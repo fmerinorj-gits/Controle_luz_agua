@@ -1,4 +1,4 @@
-# === APLICATIVO CONTROLE LUZ & ÁGUA - VERSÃO 1.19 ===
+# === APLICATIVO CONTROLE LUZ & ÁGUA - VERSÃO 1.20 ===
 import math
 import streamlit as st
 import streamlit.components.v1 as components
@@ -8,7 +8,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import gspread
 from google.oauth2.service_account import Credentials
 
-VERSAO_APP = "1.19"
+VERSAO_APP = "1.20"
 LIMITE_RELOGIO = 100000.0  # Virada total após 99999,99 -> 00000,00
 
 st.set_page_config(
@@ -104,6 +104,124 @@ def safe_float(val):
 
 def truncar_inteiro(val):
     return int(math.floor(safe_float(val) + 1e-9))
+
+def ordenar_df_por_data(df):
+    """
+    Ordena o DataFrame cronologicamente pela coluna 'Data' (DD/MM/YYYY).
+    Retorna: (df_ordenado, estava_fora_de_ordem)
+    """
+    if df.empty or 'Data' not in df.columns or len(df) < 2:
+        return df, False
+    dts = pd.to_datetime(df['Data'].astype(str).str.strip(), format='%d/%m/%Y', errors='coerce')
+    if dts.isna().any():
+        return df, False
+    ordem_atual = list(df.index)
+    df_tmp = df.copy()
+    df_tmp['_dt_ord'] = dts
+    df_ord = df_tmp.sort_values('_dt_ord', kind='mergesort')
+    estava_fora = list(df_ord.index) != ordem_atual
+    df_ord = df_ord.drop(columns=['_dt_ord']).reset_index(drop=True)
+    return df_ord, estava_fora
+
+def salvar_linha_ordenada(planilha, df_atual, nova_linha, colunas_esperadas, col_fim):
+    """
+    Salva ou atualiza uma leitura garantindo que a planilha no Google Sheets
+    permaneça sempre em ordem cronológica crescente por Data.
+    Retorna True se houve reordenação de linhas na planilha.
+    """
+    data_nova_str = str(nova_linha[0]).strip()
+    dt_nova = datetime.strptime(data_nova_str, "%d/%m/%Y").date()
+
+    if df_atual.empty or 'Data' not in df_atual.columns:
+        planilha.append_row(nova_linha, value_input_option="USER_ENTERED")
+        return False
+
+    linhas = []
+    for _, row in df_atual.iterrows():
+        linhas.append([str(row.get(c, "")).strip() for c in colunas_esperadas])
+
+    datas_existentes = [r[0] for r in linhas]
+
+    if data_nova_str in datas_existentes:
+        idx = datas_existentes.index(data_nova_str)
+        linhas[idx] = nova_linha
+        try:
+            dts = [datetime.strptime(r[0], "%d/%m/%Y").date() for r in linhas]
+            if dts == sorted(dts):
+                linha_p = idx + 2
+                planilha.update(
+                    values=[nova_linha],
+                    range_name=f"A{linha_p}:{col_fim}{linha_p}",
+                    value_input_option="USER_ENTERED"
+                )
+                return False
+        except Exception:
+            linha_p = idx + 2
+            planilha.update(
+                values=[nova_linha],
+                range_name=f"A{linha_p}:{col_fim}{linha_p}",
+                value_input_option="USER_ENTERED"
+            )
+            return False
+    else:
+        try:
+            dts_ant = [datetime.strptime(r[0], "%d/%m/%Y").date() for r in linhas]
+            if dts_ant == sorted(dts_ant) and dt_nova >= dts_ant[-1]:
+                planilha.append_row(nova_linha, value_input_option="USER_ENTERED")
+                return False
+            linhas.append(nova_linha)
+        except Exception:
+            planilha.append_row(nova_linha, value_input_option="USER_ENTERED")
+            return False
+
+    # Data retroativa ou planilha fora de ordem: ordena tudo cronologicamente e grava em lote único
+    linhas.sort(key=lambda r: datetime.strptime(r[0], "%d/%m/%Y").date())
+    planilha.update(
+        values=linhas,
+        range_name=f"A2:{col_fim}{len(linhas) + 1}",
+        value_input_option="USER_ENTERED"
+    )
+    return True
+
+def detectar_dias_em_branco(df_l, df_a, luz_ini_str, luz_fim_str, agua_ini_str, agua_fim_str):
+    """
+    Varre o ciclo ativo (do dia seguinte à abertura até ontem) e retorna
+    uma lista ordenada de tuplas (date_obj, set_de_rotulos) para dias sem leitura.
+    """
+    ontem = hoje_br() - timedelta(days=1)
+    faltantes = {}
+
+    def checar(df, ini_str, fim_str, rotulo):
+        if df.empty or 'Data' not in df.columns:
+            return
+        try:
+            dt_ini = datetime.strptime(str(ini_str).strip(), "%d/%m/%Y").date()
+        except Exception:
+            return
+        try:
+            dt_fim = datetime.strptime(str(fim_str).strip(), "%d/%m/%Y").date()
+        except Exception:
+            dt_fim = ontem
+
+        datas_ok = set()
+        for d_str in df['Data']:
+            try:
+                datas_ok.add(datetime.strptime(str(d_str).strip(), "%d/%m/%Y").date())
+            except Exception:
+                pass
+        if not datas_ok:
+            return
+
+        dt_limite = min(ontem, dt_fim)
+        dia_cursor = dt_ini + timedelta(days=1)
+        while dia_cursor <= dt_limite:
+            if dia_cursor not in datas_ok:
+                faltantes.setdefault(dia_cursor, set()).add(rotulo)
+            dia_cursor += timedelta(days=1)
+
+    checar(df_l, luz_ini_str, luz_fim_str, "Luz")
+    checar(df_a, agua_ini_str, agua_fim_str, "Água")
+    return sorted(faltantes.items(), key=lambda x: x[0])
 
 def calcular_consumo_com_virada(leitura_atual, leitura_anterior, casas=3):
     """
@@ -261,7 +379,7 @@ def calcular_dias(inicio_str, fim_str, ultima_data_lida_str=None):
 
 def calcular_projecao_luz_inteligente(df_dados, col_nome, dias_totais, dias_decorridos, janela_dias=7):
     """
-    Calcula a projeção de fechamento da Luz (Calibrada V1.19):
+    Calcula a projeção de fechamento da Luz (Calibrada V1.19+):
     - Abre e fecha o ciclo em número inteiro (padrão faturamento Light).
     - Suporta virada geral do relógio (99999 -> 00000).
     - Nos primeiros 7 dias, usa 100% a média geral do ciclo (evita distorções na largada).
@@ -271,8 +389,9 @@ def calcular_projecao_luz_inteligente(df_dados, col_nome, dias_totais, dias_deco
     if df_dados.empty or len(df_dados) < 1 or col_nome not in df_dados.columns or dias_decorridos <= 0:
         return 0.0, 0.0, 0.0, 0.0
 
-    leitura_ini_int = float(truncar_inteiro(df_dados[col_nome].iloc[0]))
-    leitura_ult_real = safe_float(df_dados[col_nome].iloc[-1])
+    df_ord, _ = ordenar_df_por_data(df_dados)
+    leitura_ini_int = float(truncar_inteiro(df_ord[col_nome].iloc[0]))
+    leitura_ult_real = safe_float(df_ord[col_nome].iloc[-1])
     leitura_ult_int = float(truncar_inteiro(leitura_ult_real))
 
     dias_restantes = max(0, dias_totais - dias_decorridos)
@@ -290,7 +409,7 @@ def calcular_projecao_luz_inteligente(df_dados, col_nome, dias_totais, dias_deco
     media_recente = media_geral
     if dias_decorridos > janela_dias:
         try:
-            df_tmp = df_dados.copy()
+            df_tmp = df_ord.copy()
             df_tmp['Dt'] = pd.to_datetime(df_tmp['Data'], format='%d/%m/%Y', errors='coerce')
             df_tmp['Val'] = df_tmp[col_nome].apply(safe_float)
             df_tmp = df_tmp.dropna(subset=['Dt']).sort_values('Dt')
@@ -369,6 +488,19 @@ try:
     raw_luz = planilha_luz.get_values()
     if len(raw_luz) > 1:
         df_luz = pd.DataFrame(raw_luz[1:], columns=raw_luz[0])
+        df_luz, fora_ordem_luz = ordenar_df_por_data(df_luz)
+        # Auto-cura na abertura: se houver linhas fora de ordem na guia Luz, organiza automaticamente
+        if fora_ordem_luz:
+            try:
+                cols_l = ["Data", "Frente", "100", "Fundos"]
+                linhas_l = [[str(r.get(c, "")).strip() for c in cols_l] for _, r in df_luz.iterrows()]
+                planilha_luz.update(
+                    values=linhas_l,
+                    range_name=f"A2:D{len(linhas_l) + 1}",
+                    value_input_option="USER_ENTERED"
+                )
+            except Exception:
+                pass
     else:
         df_luz = pd.DataFrame(columns=["Data", "Frente", "100", "Fundos"])
 except Exception:
@@ -379,6 +511,19 @@ try:
     raw_agua = planilha_agua.get_values()
     if len(raw_agua) > 1:
         df_agua = pd.DataFrame(raw_agua[1:], columns=raw_agua[0])
+        df_agua, fora_ordem_agua = ordenar_df_por_data(df_agua)
+        # Auto-cura na abertura: se houver linhas fora de ordem na guia Água, organiza automaticamente
+        if fora_ordem_agua:
+            try:
+                cols_a = ["Data", "Agua"]
+                linhas_a = [[str(r.get(c, "")).strip() for c in cols_a] for _, r in df_agua.iterrows()]
+                planilha_agua.update(
+                    values=linhas_a,
+                    range_name=f"A2:B{len(linhas_a) + 1}",
+                    value_input_option="USER_ENTERED"
+                )
+            except Exception:
+                pass
         # Auto-correção da Linha 2 da Água: garante que a abertura do ciclo na célula B2 seja sempre inteira
         if not df_agua.empty and 'Agua' in df_agua.columns:
             str_b2_atual = str(df_agua['Agua'].iloc[0]).strip()
@@ -551,14 +696,59 @@ if menu == "Registro Diário":
     if "msg_alerta" in st.session_state:
         st.warning(st.session_state.pop("msg_alerta"))
 
-    data_registro = st.date_input("Data da Leitura", value=hoje_br(), format="DD/MM/YYYY")
+    hoje_atual = hoje_br()
+    if st.session_state.get("ultimo_hoje_br") != hoje_atual:
+        st.session_state["ultimo_hoje_br"] = hoje_atual
+        st.session_state["data_registro_input"] = hoje_atual
+    if "data_registro_input" not in st.session_state:
+        st.session_state["data_registro_input"] = hoje_atual
+
+    def selecionar_data_registro(nova_dt):
+        st.session_state["data_registro_input"] = nova_dt
+
+    dias_em_branco = detectar_dias_em_branco(
+        df_luz, df_agua, luz_ini_cfg, luz_fim_cfg, agua_ini_cfg, agua_fim_cfg
+    )
+    if dias_em_branco:
+        lista_txt = ", ".join([
+            f"**{dt.strftime('%d/%m/%Y')}**" + ("" if len(rots) == 2 else f" ({'/'.join(sorted(rots))})")
+            for dt, rots in dias_em_branco
+        ])
+        primeiro_dia_branco = dias_em_branco[0][0]
+        st.warning(f"⚠️ Dia(s) em branco detectado(s) neste ciclo: {lista_txt}")
+        if st.session_state["data_registro_input"] != primeiro_dia_branco:
+            st.button(
+                f"⏪ Preencher dia em branco ({primeiro_dia_branco.strftime('%d/%m/%Y')})",
+                on_click=selecionar_data_registro,
+                args=(primeiro_dia_branco,),
+                use_container_width=True
+            )
+
+    data_registro = st.date_input(
+        "Data da Leitura",
+        format="DD/MM/YYYY",
+        key="data_registro_input"
+    )
     data_str = data_registro.strftime("%d/%m/%Y")
+
+    if data_registro != hoje_atual:
+        st.info(
+            f"📅 **Atenção:** a data selecionada (**{data_str}**) não é a data de hoje (**{hoje_atual.strftime('%d/%m/%Y')}**). "
+            f"Ao salvar, a planilha será organizada automaticamente por data."
+        )
+        st.button(
+            f"📅 Voltar para Hoje ({hoje_atual.strftime('%d/%m/%Y')})",
+            on_click=selecionar_data_registro,
+            args=(hoje_atual,),
+            use_container_width=True
+        )
 
     f_def = c_def = fu_def = a_def = None
     f_ant_base = ultima_frente
     c_ant_base = ultima_cem
     fu_ant_base = ultima_fundos
     a_ant_base = ultima_agua
+    f_prox_base = c_prox_base = fu_prox_base = a_prox_base = None
     tem_hist_luz = not df_luz.empty
     tem_hist_agua = not df_agua.empty
 
@@ -571,6 +761,12 @@ if menu == "Registro Diário":
             f_ant_base = safe_float(ant_luz['Frente'].iloc[-1])
             c_ant_base = safe_float(ant_luz['100'].iloc[-1])
             fu_ant_base = safe_float(ant_luz['Fundos'].iloc[-1])
+
+        prox_luz = df_temp_luz[df_temp_luz['Data_Real'] > data_atual_dt].sort_values('Data_Real')
+        if not prox_luz.empty:
+            f_prox_base = safe_float(prox_luz['Frente'].iloc[0])
+            c_prox_base = safe_float(prox_luz['100'].iloc[0])
+            fu_prox_base = safe_float(prox_luz['Fundos'].iloc[0])
 
         linha_dia_luz = df_luz[df_luz['Data'] == data_str]
         if not linha_dia_luz.empty:
@@ -588,6 +784,10 @@ if menu == "Registro Diário":
         ant_agua = df_temp_agua[df_temp_agua['Data_Real'] < data_atual_dt].sort_values('Data_Real')
         if not ant_agua.empty:
             a_ant_base = safe_float(ant_agua['Agua'].iloc[-1])
+
+        prox_agua = df_temp_agua[df_temp_agua['Data_Real'] > data_atual_dt].sort_values('Data_Real')
+        if not prox_agua.empty:
+            a_prox_base = safe_float(prox_agua['Agua'].iloc[0])
 
         linha_dia_agua = df_agua[df_agua['Data'] == data_str]
         if not linha_dia_agua.empty:
@@ -659,30 +859,29 @@ if menu == "Registro Diário":
                 if tem_hist_agua and salto_a > 5.0:
                     alertas.append(f"Água subiu {salto_a:.3f} m³ ({a_ant_base:.3f} → {a_abs:.3f})")
 
+                # Conferência extra ao inserir data retroativa: verifica se não ficou maior que o dia seguinte já salvo
+                if f_prox_base is not None and f_abs > f_prox_base and (f_abs - f_prox_base) < 50000:
+                    alertas.append(f"Frente ({f_abs:.1f}) ficou maior que o dia seguinte já salvo ({f_prox_base:.1f})")
+                if c_prox_base is not None and c_abs > c_prox_base and (c_abs - c_prox_base) < 50000:
+                    alertas.append(f"100 ({c_abs:.1f}) ficou maior que o dia seguinte já salvo ({c_prox_base:.1f})")
+                if fu_prox_base is not None and fu_abs > fu_prox_base and (fu_abs - fu_prox_base) < 50000:
+                    alertas.append(f"Fundos ({fu_abs:.1f}) ficou maior que o dia seguinte já salvo ({fu_prox_base:.1f})")
+                if a_prox_base is not None and a_abs > a_prox_base and (a_abs - a_prox_base) < 50000:
+                    alertas.append(f"Água ({a_abs:.3f}) ficou maior que o dia seguinte já salvo ({a_prox_base:.3f})")
+
                 if alertas:
                     st.session_state["msg_alerta"] = "⚠️ Consumo atípico detectado (verifique se houve erro de digitação): " + " | ".join(alertas)
 
-                if not df_luz.empty and 'Data' in df_luz.columns:
-                    idx_luz = df_luz.index[df_luz['Data'] == data_str].tolist()
-                    if idx_luz:
-                        linha_p = idx_luz[0] + 2
-                        planilha_luz.update(values=[linha_luz], range_name=f"A{linha_p}:D{linha_p}", value_input_option="USER_ENTERED")
-                    else:
-                        planilha_luz.append_row(linha_luz, value_input_option="USER_ENTERED")
-                else:
-                    planilha_luz.append_row(linha_luz, value_input_option="USER_ENTERED")
+                reord_l = salvar_linha_ordenada(planilha_luz, df_luz, linha_luz, ["Data", "Frente", "100", "Fundos"], "D")
+                reord_a = salvar_linha_ordenada(planilha_agua, df_agua, linha_agua, ["Data", "Agua"], "B")
 
-                if not df_agua.empty and 'Data' in df_agua.columns:
-                    idx_agua = df_agua.index[df_agua['Data'] == data_str].tolist()
-                    if idx_agua:
-                        linha_pa = idx_agua[0] + 2
-                        planilha_agua.update(values=[linha_agua], range_name=f"A{linha_pa}:B{linha_pa}", value_input_option="USER_ENTERED")
-                    else:
-                        planilha_agua.append_row(linha_agua, value_input_option="USER_ENTERED")
-                else:
-                    planilha_agua.append_row(linha_agua, value_input_option="USER_ENTERED")
+                txt_reord = " — planilha reordenada automaticamente por data!" if (reord_l or reord_a) else ""
+                st.session_state["msg_sucesso"] = f"✅ Dados SALVOS para o dia {data_str} (Luz: {mes_ano_luz} | Água: {mes_ano_agua}){txt_reord}"
 
-                st.session_state["msg_sucesso"] = f"✅ Dados SALVOS para o dia {data_str} (Luz: {mes_ano_luz} | Água: {mes_ano_agua})!"
+                # Se acabou de preencher uma data atrasada, já volta o seletor para Hoje automaticamente
+                if data_registro != hoje_atual:
+                    st.session_state["data_registro_input"] = hoje_atual
+
                 st.rerun()
             except Exception as e:
                 st.error(f"⚠️ Erro ao salvar: {e}")
@@ -822,6 +1021,7 @@ elif menu == "Resumo dos Ciclos":
             vals_hl = aba_h_luz.get_values()
             if len(vals_hl) > 1:
                 df_hl = pd.DataFrame(vals_hl[1:], columns=vals_hl[0])
+                df_hl, _ = ordenar_df_por_data(df_hl)
                 hc_f = calcular_consumo_com_virada(truncar_inteiro(df_hl['Frente'].iloc[-1]), truncar_inteiro(df_hl['Frente'].iloc[0]), casas=0)
                 hc_c = calcular_consumo_com_virada(truncar_inteiro(df_hl['100'].iloc[-1]), truncar_inteiro(df_hl['100'].iloc[0]), casas=0)
                 hc_fu = calcular_consumo_com_virada(truncar_inteiro(df_hl['Fundos'].iloc[-1]), truncar_inteiro(df_hl['Fundos'].iloc[0]), casas=0)
@@ -835,6 +1035,7 @@ elif menu == "Resumo dos Ciclos":
             vals_ha = aba_h_agua.get_values()
             if len(vals_ha) > 1:
                 df_ha = pd.DataFrame(vals_ha[1:], columns=vals_ha[0])
+                df_ha, _ = ordenar_df_por_data(df_ha)
                 ini_ha_int = truncar_inteiro(df_ha['Agua'].iloc[0])
                 ult_ha_real = safe_float(df_ha['Agua'].iloc[-1])
                 ult_ha_int = truncar_inteiro(ult_ha_real)
@@ -1121,4 +1322,4 @@ elif menu == "Configuração de Ciclo":
                             st.rerun()
                         except Exception as e:
                             st.error(f"⚠️ Erro ao atualizar Linha 2 da Água: {e}")
-# === FIM DO CÓDIGO - VERSÃO 1.19 ===
+# === FIM DO CÓDIGO - VERSÃO 1.20 ===
