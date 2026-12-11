@@ -1,4 +1,4 @@
-# === APLICATIVO CONTROLE LUZ & ÁGUA - VERSÃO 1.20 ===
+# === APLICATIVO CONTROLE LUZ & ÁGUA - VERSÃO 1.21 ===
 import math
 import streamlit as st
 import streamlit.components.v1 as components
@@ -8,7 +8,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import gspread
 from google.oauth2.service_account import Credentials
 
-VERSAO_APP = "1.20"
+VERSAO_APP = "1.21"
 LIMITE_RELOGIO = 100000.0  # Virada total após 99999,99 -> 00000,00
 
 st.set_page_config(
@@ -53,6 +53,18 @@ def get_spreadsheet_por_ano(ano_str=None):
     except gspread.SpreadsheetNotFound:
         return client.open("Controle Luz 2026")
 
+def migrar_config_ano_anterior(sheet, ano_atual):
+    try:
+        sp_ant = get_spreadsheet_por_ano(str(int(ano_atual) - 1))
+        vals_ant = sp_ant.worksheet("Configuracoes").get_values()
+        if len(vals_ant) > 1:
+            sheet.clear()
+            sheet.append_rows(vals_ant, value_input_option="USER_ENTERED")
+            return vals_ant
+    except Exception:
+        pass
+    return None
+
 def get_worksheet_config():
     ano_atual = agora_br().strftime("%Y")
     spreadsheet = get_spreadsheet_por_ano(ano_atual)
@@ -61,14 +73,7 @@ def get_worksheet_config():
     except gspread.WorksheetNotFound:
         sheet = spreadsheet.add_worksheet(title="Configuracoes", rows="100", cols="2")
         sheet.append_row(["Chave", "Valor"])
-        try:
-            sp_ant = get_spreadsheet_por_ano(str(int(ano_atual) - 1))
-            vals_ant = sp_ant.worksheet("Configuracoes").get_values()
-            if len(vals_ant) > 1:
-                sheet.clear()
-                sheet.append_rows(vals_ant, value_input_option="USER_ENTERED")
-        except Exception:
-            pass
+        migrar_config_ano_anterior(sheet, ano_atual)
     return sheet
 
 def extrair_mes_ano_ciclo(data_fim_str):
@@ -466,7 +471,13 @@ def obter_cfg_ciclo(cfg_dict, mes_ano, chave_base, padrao="", usar_ativo=True):
     return cfg_dict.get(chave_base, padrao)
 
 try:
-    raw_config_data = get_worksheet_config().get_values()
+    sheet_cfg = get_worksheet_config()
+    raw_config_data = sheet_cfg.get_values()
+    # Blindagem virada de ano: se a aba Configuracoes do ano novo existir vazia, importa do ano anterior
+    if len(raw_config_data) <= 1:
+        migrados = migrar_config_ano_anterior(sheet_cfg, agora_br().strftime("%Y"))
+        if migrados:
+            raw_config_data = migrados
     config_dict = {}
     if len(raw_config_data) > 1:
         for row in raw_config_data[1:]:
@@ -681,6 +692,81 @@ if st.session_state.get("fechar_menu_agora", False):
                 setTimeout(tentarFecharMenu, 100);
                 setTimeout(tentarFecharMenu, 250);
             }}
+        }})();
+        </script>
+        """,
+        height=0
+    )
+
+# Navegação com [Enter] entre campos numéricos (pula para a casa de baixo)
+if menu in ["Registro Diário", "Configuração de Ciclo"]:
+    components.html(
+        f"""
+        <!-- Navegação Enter v{VERSAO_APP} -->
+        <script>
+        (function() {{
+            try {{
+                const doc = window.parent.document;
+
+                function configurarTecladoMobile() {{
+                    const forms = doc.querySelectorAll('[data-testid="stForm"]');
+                    forms.forEach(function(form) {{
+                        const inputs = Array.from(form.querySelectorAll('[data-testid="stNumberInput"] input'))
+                            .filter(function(el) {{ return !el.disabled && el.offsetParent !== null; }});
+                        inputs.forEach(function(inp, i) {{
+                            inp.setAttribute('enterkeyhint', i < inputs.length - 1 ? 'next' : 'done');
+                        }});
+                    }});
+                }}
+
+                if (window.parent.__luzEnterHandler) {{
+                    doc.removeEventListener('keydown', window.parent.__luzEnterHandler, true);
+                }}
+
+                window.parent.__luzEnterHandler = function(e) {{
+                    if (e.key !== 'Enter' && e.keyCode !== 13) return;
+                    const alvo = e.target;
+                    if (!alvo || alvo.tagName !== 'INPUT') return;
+
+                    const form = alvo.closest('[data-testid="stForm"]');
+                    if (!form) return;
+
+                    const numBox = alvo.closest('[data-testid="stNumberInput"]');
+                    if (!numBox) return;
+
+                    const inputs = Array.from(form.querySelectorAll('[data-testid="stNumberInput"] input'))
+                        .filter(function(el) {{ return !el.disabled && el.offsetParent !== null; }});
+                    if (inputs.length <= 1) return;
+
+                    const idx = inputs.indexOf(alvo);
+                    if (idx === -1) return;
+
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.stopImmediatePropagation();
+
+                    if (idx < inputs.length - 1) {{
+                        const prox = inputs[idx + 1];
+                        prox.focus();
+                        try {{
+                            if (typeof prox.select === 'function') {{
+                                prox.select();
+                            }}
+                        }} catch (err) {{}}
+                    }} else {{
+                        alvo.blur();
+                        const btnSalvar = form.querySelector('[data-testid="stFormSubmitButton"] button');
+                        if (btnSalvar) {{
+                            setTimeout(function() {{ btnSalvar.focus(); }}, 30);
+                        }}
+                    }}
+                }};
+
+                doc.addEventListener('keydown', window.parent.__luzEnterHandler, true);
+                configurarTecladoMobile();
+                setTimeout(configurarTecladoMobile, 300);
+                setTimeout(configurarTecladoMobile, 900);
+            }} catch (e) {{}}
         }})();
         </script>
         """,
@@ -1322,4 +1408,4 @@ elif menu == "Configuração de Ciclo":
                             st.rerun()
                         except Exception as e:
                             st.error(f"⚠️ Erro ao atualizar Linha 2 da Água: {e}")
-# === FIM DO CÓDIGO - VERSÃO 1.20 ===
+# === FIM DO CÓDIGO - VERSÃO 1.21 ===
