@@ -9,8 +9,13 @@ on:
 jobs:
   acordar_streamlit:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     timeout-minutes: 10
     steps:
+      - name: Clonar repositório
+        uses: actions/checkout@v4
+
       - name: Configurar Python
         uses: actions/setup-python@v6
         with:
@@ -60,3 +65,12 @@ jobs:
 
           asyncio.run(main())
           EOF
+
+      - name: Manter repositório ativo (Commit automático)
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          date -u > heartbeat.txt
+          git add heartbeat.txt
+          git commit -m "Keep-alive automático" || exit 0
+          git push
