@@ -1,6 +1,6 @@
 # === APLICATIVO CONTROLE LUZ & ÁGUA - VERSÃO 1.22 ===
 import math
-import satreamlit as st
+import streamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
 from datetime import datetime, date, timezone, timedelta
