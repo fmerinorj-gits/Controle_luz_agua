@@ -1,6 +1,6 @@
-# === APLICATIVO CONTROLE LUZ & ÁGUA - VERSÃO 1.21 ===
+# === APLICATIVO CONTROLE LUZ & ÁGUA - VERSÃO 1.22 ===
 import math
-import streamlit as st
+import satreamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
 from datetime import datetime, date, timezone, timedelta
@@ -8,7 +8,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import gspread
 from google.oauth2.service_account import Credentials
 
-VERSAO_APP = "1.21"
+VERSAO_APP = "1.22"
 LIMITE_RELOGIO = 100000.0  # Virada total após 99999,99 -> 00000,00
 
 st.set_page_config(
@@ -382,13 +382,14 @@ def calcular_dias(inicio_str, fim_str, ultima_data_lida_str=None):
     except Exception:
         return 30, 1
 
-def calcular_projecao_luz_inteligente(df_dados, col_nome, dias_totais, dias_decorridos, janela_dias=7):
+def calcular_projecao_luz_inteligente(df_dados, col_nome, dias_totais, dias_decorridos, janela_dias=4):
     """
-    Calcula a projeção de fechamento da Luz (Calibrada V1.19+):
+    Calcula a projeção de fechamento da Luz (Calibrada V1.22):
     - Abre e fecha o ciclo em número inteiro (padrão faturamento Light).
     - Suporta virada geral do relógio (99999 -> 00000).
-    - Nos primeiros 7 dias, usa 100% a média geral do ciclo (evita distorções na largada).
-    - A partir do 8º dia, pondera 75% média geral do ciclo + 25% ritmo da última semana (7d).
+    - Nos primeiros 4 dias, usa 100% a média acumulada do ciclo (antes de haver janela recente completa).
+    - A partir do 5º dia, pondera 75% ritmo recente (últimos 4 dias) + 25% média acumulada do ciclo,
+      garantindo maior precisão nos dias finais quando há mudanças de consumo/clima.
     Retorna: (projecao_calibrada, projecao_media_geral, media_geral_dia, media_recente_dia)
     """
     if df_dados.empty or len(df_dados) < 1 or col_nome not in df_dados.columns or dias_decorridos <= 0:
@@ -424,7 +425,7 @@ def calcular_projecao_luz_inteligente(df_dados, col_nome, dias_totais, dias_deco
                 dt_ult = df_tmp['Dt'].iloc[-1]
                 val_ult = df_tmp['Val'].iloc[-1]
 
-                # Busca uma leitura âncora próxima de 'janela_dias' (7 dias) atrás
+                # Busca uma leitura âncora próxima de 'janela_dias' (4 dias) atrás
                 candidatos = df_tmp[(df_tmp['Dt'] > dt_ini) & (df_tmp['Dt'] < dt_ult)].copy()
                 if not candidatos.empty:
                     dt_alvo = dt_ult - pd.Timedelta(days=janela_dias)
@@ -437,7 +438,7 @@ def calcular_projecao_luz_inteligente(df_dados, col_nome, dias_totais, dias_deco
         except Exception:
             media_recente = media_geral
 
-    ritmo_futuro = (0.75 * media_geral) + (0.25 * media_recente)
+    ritmo_futuro = (0.75 * media_recente) + (0.25 * media_geral)
     proj_calibrada_bruta = consumo_acumulado + (dias_restantes * ritmo_futuro)
     proj_calibrada = float(arredondar_excel(proj_calibrada_bruta, 2))
     return proj_calibrada, float(arredondar_excel(proj_linear, 2)), media_geral, media_recente
@@ -1003,7 +1004,7 @@ elif menu in ["Frente", "100", "Fundos"]:
     info_abaixo50 = " *(Abaixo de R$ 50,00: se fechar assim, acumula p/ próx. ciclo)*" if 0 < v_rs < 50.0 else ""
     st.caption(
         f"🔢 Leitura: Início **{l_ini}** → Atual **{l_atu:.1f}** (Fechamento Inteiro: **{truncar_inteiro(l_atu)}**) | "
-        f"📈 Média Ciclo: **{m_ger:.2f} kWh/d** | 🔥 Ritmo 7d: **{m_rec:.2f} kWh/d** "
+        f"📈 Média Ciclo: **{m_ger:.2f} kWh/d** | 🔥 Ritmo 4d: **{m_rec:.2f} kWh/d** "
         f"(Linear: {p_lin:.1f} kWh / R$ {v_lin_rs:.2f}){info_res}{info_abaixo50}"
     )
 
@@ -1084,7 +1085,7 @@ elif menu == "Resumo dos Ciclos":
         if (res_frente + res_cem + res_fundos) > 0:
             nota_acumulo = f" | 💰 *Inclui resíduo acumulado do ciclo anterior (Frente: R$ {res_frente:.2f}, 100: R$ {res_cem:.2f}, Fundos: R$ {res_fundos:.2f}).*"
         st.caption(
-            f"💡 *Previsão Calibrada (75% média do ciclo + 25% últimos 7 dias). "
+            f"💡 *Previsão Calibrada (75% últimos 4 dias + 25% média acumulada). "
             f"Ref. Linear pura: Frente {prev_lin_frente:.1f} kWh (R$ {rs_lin_frente:.2f}) | "
             f"100+Fundos {prev_lin_cem + prev_lin_fundos:.1f} kWh (R$ {rs_lin_cem + rs_lin_fundos:.2f}). "
             f"Valores individuais marcados com (*) estão abaixo de R$ 50,00 (se fecharem assim, acumulam para o próximo ciclo).* {nota_acumulo}"
@@ -1408,4 +1409,4 @@ elif menu == "Configuração de Ciclo":
                             st.rerun()
                         except Exception as e:
                             st.error(f"⚠️ Erro ao atualizar Linha 2 da Água: {e}")
-# === FIM DO CÓDIGO - VERSÃO 1.21 ===
+# === FIM DO CÓDIGO - VERSÃO 1.22 ===
